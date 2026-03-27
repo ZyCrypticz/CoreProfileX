@@ -44,7 +44,7 @@ local CoinsUpdated     = getOrCreate(remotes, "RemoteEvent",   "CoinsUpdated") :
 --// system table
 local CoinsSystem = {}
 
--- gives coins (legal money printing 🤑)
+-- gives coins (legal money printing)
 function CoinsSystem.Award(player: Player, amount: number)
     local profile = ProfileService:WaitForProfile(player, 5)
 
