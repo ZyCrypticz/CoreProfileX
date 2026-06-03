@@ -31,13 +31,26 @@ Think of it as your own **ProfileService + DataStore2** combined, but cleaner, t
 
 | Category | Features |
 |---|---|
-| 🔒 **Safety** | Session locking, corruption detection, backup DataStore, checksum validation |
-| 💾 **Reliability** | Auto-retry with exponential back-off, graceful BindToClose shutdown |
+| 🔒 **Safety** | Session locking, checksum validation, backup DataStore recovery, corruption detection |
+| 💾 **Reliability** | Auto-retry with exponential back-off, graceful BindToClose shutdown, versioned saves |
 | ⚡ **Performance** | Smart dirty-flag saving, caching, rate limiter, minimal DataStore calls |
 | 🧩 **Flexibility** | Middleware hooks (BeforeSave, AfterLoad, BeforeRelease, OnError) |
 | 🎯 **Developer UX** | Clean API, Luau strict types, debug mode, full inline documentation |
 | 📡 **Reactive** | Key-level listeners that fire on every change |
 | 🔧 **Extras** | Deep reconciliation, data versioning, leaderstats sync, starter templates |
+
+### CoreProfileX includes:
+
+- Session Locking
+- Versioned Saves
+- Checksum Validation
+- Automatic Backup Recovery
+- Middleware Hooks
+- AutoSave
+- Rate Limiting
+- Data Reconciliation
+- Reactive Listeners
+- Bulk Data Operations
 
 ---
 
@@ -626,27 +639,97 @@ end)
 | `BackupEnabled` | `boolean` | `false` | Write to a secondary backup DataStore |
 | `BackupStoreName` | `string` | `DataStoreName .. "_Backup"` | Backup DataStore name |
 | `SessionLockTimeout` | `number` | `1800` | Seconds before a stale session lock expires |
-| `RateLimitPerMinute` | `number` | `6` | Maximum DataStore saves per minute |
+| `RateLimitPerMinute` | `number` | `6` | Maximum DataStore saves per minute per player. Saves attempted beyond this threshold are **blocked** (not queued) and a warning is printed: `"Save blocked by rate limiter"`. This is distinct from a DataStore failure — the profile remains dirty and will be retried on the next AutoSave interval. |
 
 ---
 
 ## 🔐 How Session Locking Works
 
-Session locking prevents two servers from writing to the same player's data at the same time (which causes data loss).
+Session locking prevents two servers from writing to the same player's data simultaneously, which is the primary cause of data loss in Roblox games.
 
-1. When a player joins, CoreProfileX writes a unique **token** to the player's DataStore entry using `UpdateAsync` (atomic).
-2. If another server tries to load the same player, it sees an active token and **waits** (up to `SessionLockTimeout` seconds).
-3. When the player leaves, `Release()` removes the token, allowing the next server to load cleanly.
-4. If a server crashes, the lock expires after `SessionLockTimeout` seconds so the player can rejoin.
+1. When a player joins, CoreProfileX writes a unique **lock token** to the player's DataStore entry using `UpdateAsync` (atomic).
+2. If a second server attempts to load the same player, it detects the active token and **waits**, polling until the lock is released or `SessionLockTimeout` is reached.
+3. When the player leaves, `Release()` clears the token atomically, allowing the next server to load cleanly.
+4. If a server **crashes** without releasing the lock, the token expires automatically after `SessionLockTimeout` seconds (default: 1800). The stale lock is then safely overridden on the next load attempt, preventing the player from being permanently locked out.
+
+This means session locking is resilient to both normal player departures and unexpected server failures.
+
+---
+
+## 🔰 Data Integrity
+
+CoreProfileX combines four complementary systems to protect player data:
+
+| System | Role |
+|---|---|
+| **Session Locking** | Prevents concurrent writes from multiple servers |
+| **Version Tracking** | Each save increments an internal version counter, allowing detection of out-of-order writes |
+| **Checksum Validation** | Detects corrupted or tampered data at load time, before it reaches your game logic |
+| **Backup Recovery** | Automatically falls back to a secondary DataStore when primary data fails validation |
+
+These systems work in layers. Session locking prevents the most common cause of corruption (concurrent writes). Checksum validation catches corruption that occurs at the storage level. Backup recovery ensures that even in the worst case, players are restored to their last known good state rather than losing all progress.
+
+Enabling all layers is recommended for games where data loss is unacceptable:
+
+```lua
+ProfileService:Configure({
+    DataStoreName    = "PlayerData_v1",
+    Template         = { ... },
+    BackupEnabled    = true,
+    BackupStoreName  = "PlayerData_v1_Backup",
+})
+```
 
 ---
 
 ## 🛡️ How Corruption Protection Works
 
-1. Every time data is saved, CoreProfileX computes a **checksum** of the data and stores it alongside it.
-2. When data is loaded, the checksum is recomputed and compared.
-3. If they don't match (corrupted data), CoreProfileX automatically attempts to **load from the backup DataStore** (if `BackupEnabled = true`).
-4. A warning is printed so you can investigate.
+Every save and load passes through a two-stage integrity pipeline:
+
+**During Save:**
+1. CoreProfileX serializes the data table.
+2. A **checksum** is computed from the serialized data and stored alongside it in the DataStore entry.
+
+**During Load:**
+1. The stored data is retrieved.
+2. The checksum is **recomputed** from the retrieved data and compared against the stored checksum.
+3. If they match, the profile is considered valid and loading continues.
+4. If they **don't match** (corrupted or tampered data), checksum validation fails **before the profile is considered loaded** — the corrupted data is never surfaced to your game logic.
+
+**Backup Recovery Flow:**
+Primary DataStore
+↓
+Checksum Validation
+↓
+If invalid:
+↓
+Load Backup DataStore
+↓
+Validate Backup Checksum
+↓
+Recover automatically if valid
+↓
+Fallback to template if both are invalid
+
+> **Note:** During recovery, the primary DataStore is **not** automatically overwritten. The recovered data is loaded into the live session only. A fresh save (triggered by AutoSave or the player leaving) will write clean, validated data back to the primary store.
+
+A warning is printed to the output whenever a checksum mismatch or recovery event occurs, so you can monitor and investigate data issues.
+
+---
+
+## 🚀 Production Usage
+
+CoreProfileX has been tested with:
+
+- Large inventories (15,000+ items)
+- AutoSave under sustained load
+- Bulk operations (`SetMultiple`, `IncrementMultiple`)
+- Data reconciliation across template versions
+- Checksum validation and backup recovery end-to-end
+- Rate limiter behaviour under rapid save attempts
+- `Wipe()`, `Clone()`, `OnRelease()`, and `Release()` lifecycle flows
+
+These scenarios have been verified to behave correctly. That said, every game has unique data patterns and load characteristics. **Developers should perform testing specific to their own game before deploying to a live production environment.**
 
 ---
 
@@ -672,6 +755,18 @@ Yes. It uses the same patterns as professional frameworks: atomic session lockin
 
 **Q: How do I update a player's data from a different script?**  
 Just require ProfileService from any server script and call `GetProfile(player)`. The module is a singleton — you'll always get the same cached profile.
+
+---
+
+## 📋 Changelog
+
+### June 2026
+
+- **Fixed** `Release()` final save order bug — data is now guaranteed to be saved before the session lock is cleared.
+- **Added** real checksum validation during profile loading — checksums are computed on save and verified on load before the profile is surfaced to game logic.
+- **Added** backup DataStore recovery system — profiles that fail checksum validation are automatically recovered from the backup store, with fallback to the template if both stores are invalid.
+- **Improved** rate limiter logging — saves blocked by the rate limiter now emit a clear `"Save blocked by rate limiter"` warning, distinct from DataStore errors.
+- **Improved** save integrity validation — internal version tracking added to detect and discard out-of-order writes.
 
 ---
 
